@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
@@ -129,7 +130,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	gatewayAPIAvailable, err := gatewayHTTPRouteAvailable(mgr.GetClient())
+	ctx := ctrl.SetupSignalHandler()
+	gatewayAPIAvailable, err := gatewayHTTPRouteAvailable(ctx, mgr.GetClient())
 	if err != nil {
 		setupLog.Error(err, "error checking for HTTPRoute availability")
 		os.Exit(1)
@@ -164,15 +166,15 @@ func main() {
 	}
 
 	setupLog.Info("starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
 }
 
 // gvkAvailable returns true if the apiserver serves the provided GVK.
-func gvkAvailable(c client.Client, gvk schema.GroupVersionKind) (bool, error) {
-	_, err := c.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+func gvkAvailable(ctx context.Context, c client.Client, gvk schema.GroupVersionKind) (bool, error) {
+	_, err := c.RESTMapper().RESTMappingWithContext(ctx, gvk.GroupKind(), gvk.Version)
 	if err == nil {
 		return true, nil
 	}
@@ -182,8 +184,8 @@ func gvkAvailable(c client.Client, gvk schema.GroupVersionKind) (bool, error) {
 	return false, err
 }
 
-func gatewayHTTPRouteAvailable(c client.Client) (bool, error) {
-	available, err := gvkAvailable(c, schema.FromAPIVersionAndKind("gateway.networking.k8s.io/v1", "HTTPRoute"))
+func gatewayHTTPRouteAvailable(ctx context.Context, c client.Client) (bool, error) {
+	available, err := gvkAvailable(ctx, c, schema.FromAPIVersionAndKind("gateway.networking.k8s.io/v1", "HTTPRoute"))
 	if err != nil {
 		return false, fmt.Errorf("error checking for HTTPRoute availability: %w", err)
 	}
