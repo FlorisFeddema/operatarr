@@ -46,6 +46,8 @@ const SonarrPort int32 = 8989
 
 const sonarrHTTPPortName = "http"
 
+const sonarrMediaVolumeName = "media"
+
 // SonarrReconciler reconciles a Sonarr object
 type SonarrReconciler struct {
 	client.Client
@@ -62,11 +64,16 @@ type sonarrReconcile struct {
 	log          logr.Logger
 	object       feddemadevv1alpha1.Sonarr
 	mediaLibrary *feddemadevv1alpha1.MediaLibrary
+	mediaClaim   string
 }
 
 // +kubebuilder:rbac:groups=feddema.dev,resources=sonarrs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=feddema.dev,resources=sonarrs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=feddema.dev,resources=sonarrs/finalizers,verbs=update
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;patch
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SonarrReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -82,9 +89,6 @@ func (r *SonarrReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(genChangedPredicate),
 		).
 		Owns(&corev1.PersistentVolumeClaim{},
-			builder.WithPredicates(genChangedPredicate),
-		).
-		Owns(&corev1.PersistentVolume{},
 			builder.WithPredicates(genChangedPredicate),
 		)
 
@@ -165,7 +169,6 @@ func (r *sonarrReconcile) reconcile() error {
 		{name: "headless Service", run: r.reconcileHeadlessService},
 		{name: "Service", run: r.reconcileService},
 		{name: "HTTPRoute", run: r.reconcileHttpRoute},
-		{name: "media PersistentVolume", run: r.reconcileMediaPersistentVolume},
 		{name: "StatefulSet", run: r.reconcileStatefulSet},
 	}
 	for _, step := range steps {
@@ -203,6 +206,11 @@ func (r *sonarrReconcile) loadMediaLibrary() error {
 	if !mediaLibrary.Status.Initialized {
 		return errors.New("referenced MediaLibrary is not initialized")
 	}
+	claim, err := resolveMediaClaim(r.ctx, r.Client, mediaLibrary, r.object.Namespace)
+	if err != nil {
+		return err
+	}
+	r.mediaClaim = claim.Name
 
 	return nil
 }
@@ -235,31 +243,28 @@ func (r *sonarrReconcile) setAvailableCondition(status metav1.ConditionStatus, r
 // preconcile handles finalizers and deletion logic
 // Returns true if reconciliation should stop
 func (r *sonarrReconcile) preconcile() (bool, error) {
+	// Check if the resource is being deleted.
+	if !r.object.GetDeletionTimestamp().IsZero() {
+		if !controllerutil.ContainsFinalizer(&r.object, finalizerName) {
+			return true, nil
+		}
+
+		// Owned resources are removed by garbage collection through owner references.
+		controllerutil.RemoveFinalizer(&r.object, finalizerName)
+		if err := r.Update(r.ctx, &r.object); err != nil {
+			return true, fmt.Errorf("unable to remove Sonarr finalizer: %w", err)
+		}
+		r.log.Info("Sonarr finalized")
+		return true, nil
+	}
+
 	// Check if there is a finalizer present, if not, add it
 	if !controllerutil.ContainsFinalizer(&r.object, finalizerName) {
-		if ok := controllerutil.AddFinalizer(&r.object, finalizerName); !ok {
-			return true, errors.New("unable to add finalizer to sonarr")
-		}
+		controllerutil.AddFinalizer(&r.object, finalizerName)
 		if err := r.Update(r.ctx, &r.object); err != nil {
 			return true, fmt.Errorf("unable to update Sonarr finalizer: %w", err)
 		}
 		return true, nil
-	}
-
-	// Check if the resource is being deleted.
-	if !r.object.GetDeletionTimestamp().IsZero() {
-		if controllerutil.ContainsFinalizer(&r.object, finalizerName) {
-			r.log.Info("performing finalization before deletion of sonarr")
-
-			// TODO: perform finalization
-
-			// Remove finalizer when done
-			if ok := controllerutil.RemoveFinalizer(&r.object, finalizerName); !ok {
-				return true, errors.New("unable to remove finalizer")
-			}
-			return true, nil
-		}
-		return true, errors.New("deletion requested but finalizer not found")
 	}
 	return false, nil
 }
@@ -270,19 +275,7 @@ func (r *sonarrReconcile) reconcileStatefulSet() error {
 	ss.Name = r.object.Name
 	ss.Namespace = r.object.Namespace
 	labels := labelsForResource(r.object.Name)
-	permissions := effectiveMediaPermissions(r.mediaLibrary.Spec.Permissions)
-	podSecurityContext := &corev1.PodSecurityContext{
-		RunAsNonRoot:       new(true),
-		RunAsUser:          permissions.RunAsUser,
-		RunAsGroup:         permissions.RunAsGroup,
-		FSGroup:            permissions.FSGroup,
-		SupplementalGroups: permissions.SupplementalGroups,
-	}
-	if configured := r.object.Spec.PodSpec.SecurityContext; configured != nil {
-		podSecurityContext.SELinuxOptions = configured.SELinuxOptions
-		podSecurityContext.SeccompProfile = configured.SeccompProfile
-		podSecurityContext.AppArmorProfile = configured.AppArmorProfile
-	}
+	podSecurityContext := sonarrPodSecurityContext(r.mediaLibrary, r.object.Namespace, r.object.Spec.PodSpec.SecurityContext)
 
 	opResult, err := controllerutil.CreateOrPatch(r.ctx, r.Client, ss, func() error {
 		if err := ctrl.SetControllerReference(&r.object, ss, r.Scheme); err != nil {
@@ -351,11 +344,11 @@ func (r *sonarrReconcile) reconcileStatefulSet() error {
 								},
 								{
 									Name:  "PUID",
-									Value: strconv.FormatInt(*permissions.RunAsUser, 10),
+									Value: strconv.FormatInt(*podSecurityContext.RunAsUser, 10),
 								},
 								{
 									Name:  "PGID",
-									Value: strconv.FormatInt(*permissions.RunAsGroup, 10),
+									Value: strconv.FormatInt(*podSecurityContext.RunAsGroup, 10),
 								},
 							},
 							Resources: r.object.Spec.PodSpec.Resources,
@@ -373,24 +366,22 @@ func (r *sonarrReconcile) reconcileStatefulSet() error {
 									MountPath: "/config",
 								},
 								{
-									Name:      "media",
+									Name:      sonarrMediaVolumeName,
 									MountPath: "/media",
 								},
 							},
 						},
 					},
-					// TODO: Add media volume.
 					Volumes: []corev1.Volume{
 						{
-							Name: "media",
+							Name: sonarrMediaVolumeName,
 							VolumeSource: corev1.VolumeSource{
 								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-									ClaimName: "mediaPvcName",
+									ClaimName: r.mediaClaim,
 								},
 							},
 						},
 					},
-					// TODO: Add media volume.
 				},
 			},
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
@@ -414,6 +405,34 @@ func (r *sonarrReconcile) reconcileStatefulSet() error {
 
 	logResourceOperation(r.log, "StatefulSet", ss, opResult)
 	return nil
+}
+
+func sonarrPodSecurityContext(library *feddemadevv1alpha1.MediaLibrary, namespace string, configured *corev1.PodSecurityContext) *corev1.PodSecurityContext {
+	sharedGroupID := library.Spec.Access.SharedGroupID
+	context := &corev1.PodSecurityContext{
+		RunAsNonRoot:       new(true),
+		RunAsUser:          new(defaultWorkloadID),
+		RunAsGroup:         new(defaultWorkloadID),
+		SupplementalGroups: []int64{sharedGroupID},
+	}
+	if configured != nil {
+		context.SELinuxOptions = configured.SELinuxOptions
+		context.SeccompProfile = configured.SeccompProfile
+		context.AppArmorProfile = configured.AppArmorProfile
+		if configured.RunAsUser != nil {
+			context.RunAsUser = configured.RunAsUser
+		}
+		if configured.RunAsGroup != nil {
+			context.RunAsGroup = configured.RunAsGroup
+		}
+	}
+	// fsGroup applies to all mounts, so set it only for a claim the library provisioned
+	// in Sonarr's namespace, not for an existing claim or a mirror of shared data.
+	if library.Spec.PVC.PVCName == nil && library.Namespace == namespace {
+		context.FSGroup = &sharedGroupID
+		context.FSGroupChangePolicy = new(corev1.FSGroupChangeOnRootMismatch)
+	}
+	return context
 }
 
 func (r *sonarrReconcile) reconcileService() error {
@@ -536,43 +555,5 @@ func (r *sonarrReconcile) reconcileHttpRoute() error {
 	}
 
 	logResourceOperation(r.log, "HTTPRoute", route, opResult)
-	return nil
-}
-
-func (r *sonarrReconcile) reconcileMediaPersistentVolume() error {
-	if r.mediaLibrary.Spec.CrossNamespaceAccess {
-		r.log.V(1).Info("MediaLibrary uses cross-namespace access, skipping PersistentVolume creation")
-		return nil
-	}
-
-	r.log.V(1).Info("Creating or patching media PersistentVolume")
-	pv := &corev1.PersistentVolume{}
-	pv.Name = getLibraryVolumeName(r.object.Name)
-	pv.Namespace = r.object.Namespace
-	labels := labelsForResource(r.object.Name)
-
-	mediaPvc, err := getMediaLibraryPVC(r.Client, r.ctx, *r.mediaLibrary)
-	if err != nil {
-		return fmt.Errorf("unable to get MediaLibrary PVC for PersistentVolume creation: %w", err)
-	}
-
-	opResult, err := controllerutil.CreateOrPatch(r.ctx, r.Client, pv, func() error {
-		if err := ctrl.SetControllerReference(&r.object, pv, r.Scheme); err != nil {
-			return fmt.Errorf("unable to set controller owner reference for media PersistentVolume: %w", err)
-		}
-
-		pv.SetLabels(mergeMap(pv.GetLabels(), labels))
-		pv.Spec = corev1.PersistentVolumeSpec{
-			AccessModes:      mediaPvc.Spec.AccessModes,
-			Capacity:         mediaPvc.Spec.Resources.Requests,
-			StorageClassName: *mediaPvc.Spec.StorageClassName,
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("unable to create or patch media PersistentVolume %s: %w", client.ObjectKeyFromObject(pv), err)
-	}
-
-	logResourceOperation(r.log, "PersistentVolume", pv, opResult)
 	return nil
 }

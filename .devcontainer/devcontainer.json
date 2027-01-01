@@ -14,6 +14,8 @@
     }
   },
   "remoteUser": "vscode",
+  "privileged": true,
+  "postCreateCommand": "make controller-gen envtest-assets golangci-lint",
   "containerEnv": {
     "LOCALBIN": "/home/vscode/.cache/operatarr/bin"
   }

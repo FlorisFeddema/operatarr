@@ -48,41 +48,57 @@ spec:
           spec:
             description: MediaLibrarySpec defines the desired state of MediaLibrary
             properties:
-              crossNamespaceAccess:
-                default: true
-                description: CrossNamespaceAccess defines whether the MediaLibrary
-                  should be accessible from other namespaces.
-                type: boolean
-              permissions:
-                description: Permissions defines POSIX-like permissions to set on
-                  the MediaLibrary.
+              access:
+                description: Access grants workloads access through a shared group.
                 properties:
-                  fsGroup:
-                    default: 5000
-                    description: FSGroup is the group ID to set on the MediaLibrary
-                      files.
+                  sharedGroupId:
+                    description: SharedGroupID is the numeric group ID that can access
+                      the media.
                     format: int64
+                    maximum: 4294967294
+                    minimum: 1
                     type: integer
-                  runAsGroup:
-                    default: 5000
-                    description: RunAsGroup is the group ID to run the MediaLibrary
-                      as.
-                    format: int64
-                    type: integer
-                  runAsUser:
-                    default: 5000
-                    description: RunAsUser is the user ID to run the MediaLibrary
-                      as.
-                    format: int64
-                    type: integer
-                  supplementalGroups:
-                    description: SupplementalGroups is the supplemental group IDs
-                      to set on the MediaLibrary files.
-                    items:
-                      format: int64
-                      type: integer
-                    type: array
+                required:
+                - sharedGroupId
                 type: object
+                x-kubernetes-validations:
+                - message: access is immutable
+                  rule: self == oldSelf
+              allowedNamespaces:
+                description: |-
+                  AllowedNamespaces lists other namespaces whose workloads may use this MediaLibrary.
+                  The MediaLibrary's own namespace is always allowed. The operator creates a mirror
+                  PersistentVolume and claim in each listed namespace that exists, so the backing
+                  storage must support mirroring.
+                items:
+                  maxLength: 63
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+              mirrorNodeStageSecretRef:
+                description: |-
+                  MirrorNodeStageSecretRef overrides the node stage Secret of CephFS mirrors.
+                  By default, mirrors reference the node stage Secret of the library's volume.
+                  CephFS mirrors are static ceph-csi volumes, which mount with user credentials
+                  (userID and userKey); set this for volumes whose Secret only holds admin
+                  credentials, such as volumes provisioned by Rook. The operator never reads the Secret.
+                properties:
+                  name:
+                    description: name is unique within a namespace to reference a
+                      secret resource.
+                    type: string
+                  namespace:
+                    description: namespace defines the space within which the secret
+                      name must be unique.
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: name and namespace are required
+                  rule: has(self.name) && self.name != '' && has(self.namespace) &&
+                    self.namespace != ''
               pvc:
                 description: PVC defines the PersistentVolumeClaim to use for the
                   MediaLibrary.
@@ -113,6 +129,7 @@ spec:
                       rule: self == oldSelf
                 type: object
             required:
+            - access
             - pvc
             type: object
           status:
@@ -185,6 +202,43 @@ spec:
                 description: Initialized indicates whether the MediaLibrary has been
                   initialized.
                 type: boolean
+              mirrors:
+                description: Mirrors reports the mirror claim for each allowed namespace.
+                items:
+                  description: MediaLibraryMirror reports the mirror of a MediaLibrary
+                    in an allowed namespace.
+                  properties:
+                    claimName:
+                      description: ClaimName is the name of the mirror PersistentVolumeClaim.
+                      type: string
+                    message:
+                      description: Message explains the phase.
+                      type: string
+                    namespace:
+                      description: Namespace is the allowed namespace that holds the
+                        mirror claim.
+                      type: string
+                    phase:
+                      description: Phase is the state of the mirror.
+                      enum:
+                      - Pending
+                      - Bound
+                      - NamespaceNotFound
+                      - Unsupported
+                      - Conflict
+                      type: string
+                    volumeName:
+                      description: VolumeName is the name of the mirror PersistentVolume.
+                      type: string
+                  required:
+                  - claimName
+                  - namespace
+                  - phase
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                x-kubernetes-list-type: map
             type: object
         type: object
     served: true

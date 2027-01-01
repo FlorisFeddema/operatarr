@@ -39,6 +39,29 @@ func TestMediaLibraryCreatesFoldersIdempotently(t *testing.T) {
 	}
 }
 
+func TestMediaLibrarySharedGroupFolders(t *testing.T) {
+	root := t.TempDir()
+	// A previous initialization may have created the folder before chmod succeeded.
+	if err := os.Mkdir(filepath.Join(root, tvFolder), 0700); err != nil {
+		t.Fatal(err)
+	}
+	options := &Options{EnableConfigureLibrary: true, LibraryRootPath: root}
+	for range 2 {
+		if err := MediaLibrary(logr.Discard(), options); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, folder := range []string{moviesFolder, tvFolder, musicFolder} {
+		info, err := os.Stat(filepath.Join(root, folder))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode() & (os.ModePerm | os.ModeSetgid); got != os.ModeSetgid|0770 {
+			t.Errorf("%s has mode %v, want setgid and 0770", folder, got)
+		}
+	}
+}
+
 func TestMediaLibraryInvalidOptions(t *testing.T) {
 	if err := MediaLibrary(logr.Discard(), nil); err == nil {
 		t.Fatal("expected nil options to fail")
@@ -67,7 +90,7 @@ func TestMediaLibraryRootErrors(t *testing.T) {
 	}
 }
 
-func TestMediaLibraryPreservesStatErrors(t *testing.T) {
+func TestMediaLibraryRejectsSymlinkFolders(t *testing.T) {
 	root := t.TempDir()
 	for _, folder := range []string{moviesFolder, tvFolder} {
 		path := filepath.Join(root, folder)
@@ -78,9 +101,8 @@ func TestMediaLibraryPreservesStatErrors(t *testing.T) {
 	var logs []string
 	log := funcr.NewJSON(func(output string) { logs = append(logs, output) }, funcr.Options{})
 	err := MediaLibrary(log, &Options{EnableConfigureLibrary: true, LibraryRootPath: root})
-	var pathErr *os.PathError
-	if !errors.As(err, &pathErr) {
-		t.Fatalf("expected preserved filesystem cause, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected symlink folders to be rejected, got %v", err)
 	}
 	for _, folder := range []string{moviesFolder, tvFolder} {
 		if !strings.Contains(err.Error(), filepath.Join(root, folder)) {

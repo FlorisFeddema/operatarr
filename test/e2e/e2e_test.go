@@ -17,9 +17,11 @@ limitations under the License.
 package e2e
 
 import (
+	"cmp"
 	"fmt"
+	"os"
 	"os/exec"
-	"time"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -29,94 +31,74 @@ import (
 
 const namespace = "operatarr-system"
 
-var _ = Describe("controller", Ordered, func() {
-	BeforeAll(func() {
-		By("installing prometheus operator")
-		Expect(utils.InstallPrometheusOperator()).To(Succeed())
-
-		By("installing the cert-manager")
-		Expect(utils.InstallCertManager()).To(Succeed())
-
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
-
-	AfterAll(func() {
-		By("uninstalling the Prometheus manager bundle")
-		utils.UninstallPrometheusOperator()
-
-		By("uninstalling the cert-manager bundle")
-		utils.UninstallCertManager()
-
-		By("removing manager namespace")
-		cmd := exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
-
+var _ = Describe("controller", func() {
 	Context("Operator", func() {
 		It("should run successfully", func() {
-			var controllerPodName string
-			var err error
+			const image = "example.com/operatarr:e2e"
+			cluster := cmp.Or(os.Getenv("KIND_CLUSTER"), "kind")
 
-			// projectimage stores the name of the image used in the example
-			var projectimage = "example.com/operatarr:v0.0.1"
+			By("checking the dedicated kind context before making changes")
+			current, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.TrimSpace(string(current))).To(Equal("kind-" + cluster))
 
-			By("building the manager(Operator) image")
-			cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			By("building and loading the operator image")
+			_, err = utils.Run(exec.Command("make", "e2e-image",
+				fmt.Sprintf("IMG=%s", image), fmt.Sprintf("KIND_CLUSTER=%s", cluster)))
+			Expect(err).NotTo(HaveOccurred())
 
-			By("loading the the manager(Operator) image on Kind")
-			err = utils.LoadImageToKindClusterWithName(projectimage)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			By("creating a fresh manager namespace")
+			_, err = utils.Run(exec.Command("kubectl", "create", "namespace", namespace))
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() error {
+				_, err := utils.Run(exec.Command("kubectl", "delete", "namespace", namespace, "--timeout=90s"))
+				return err
+			})
 
-			By("installing CRDs")
-			cmd = exec.Command("make", "install")
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			By("installing CRDs and deploying the controller-manager")
+			_, err = utils.Run(exec.Command("make", "install", "deploy", fmt.Sprintf("IMG=%s", image)))
+			Expect(err).NotTo(HaveOccurred())
 
-			By("deploying the controller-manager")
-			cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			By("waiting for the controller-manager deployment to become ready")
+			_, err = utils.Run(exec.Command("kubectl", "rollout", "status",
+				"deployment/operatarr-controller-manager", "-n", namespace, "--timeout=90s"))
+			Expect(err).NotTo(HaveOccurred())
 
-			By("validating that the controller-manager pod is running as expected")
-			verifyControllerUp := func() error {
-				// Get pod name
+			By("reconciling a MediaLibrary, which requires the manager's claim permissions")
+			_, err = utils.Run(exec.Command("kubectl", "create", "namespace", mediaNamespace))
+			Expect(err).NotTo(HaveOccurred())
+			// Registered after the manager cleanup, so it runs first while the manager can still release finalizers.
+			DeferCleanup(func() error {
+				_, err := utils.Run(exec.Command("kubectl", "delete", "namespace", mediaNamespace, "--timeout=90s"))
+				return err
+			})
+			apply := exec.Command("kubectl", "apply", "-n", mediaNamespace, "-f", "-")
+			apply.Stdin = strings.NewReader(mediaLibraryManifest)
+			_, err = utils.Run(apply)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "-n", mediaNamespace, "medialibrary/e2e-library",
+				"--for=jsonpath={.status.effectivePVC}=e2e-library", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "get", "-n", mediaNamespace, "pvc/e2e-library"))
+			Expect(err).NotTo(HaveOccurred())
 
-				cmd = exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
-
-				podOutput, err := utils.Run(cmd)
-				ExpectWithOffset(2, err).NotTo(HaveOccurred())
-				podNames := utils.GetNonEmptyLines(string(podOutput))
-				if len(podNames) != 1 {
-					return fmt.Errorf("expect 1 controller pods running, but got %d", len(podNames))
-				}
-				controllerPodName = podNames[0]
-				ExpectWithOffset(2, controllerPodName).Should(ContainSubstring("controller-manager"))
-
-				// Validate pod status
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				status, err := utils.Run(cmd)
-				ExpectWithOffset(2, err).NotTo(HaveOccurred())
-				if string(status) != "Running" {
-					return fmt.Errorf("controller pod in %s status", status)
-				}
-				return nil
-			}
-			EventuallyWithOffset(1, verifyControllerUp, time.Minute, time.Second).Should(Succeed())
-
+			By("deleting the MediaLibrary, which requires its finalizer to be released")
+			_, err = utils.Run(exec.Command("kubectl", "delete", "-n", mediaNamespace,
+				"medialibrary/e2e-library", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
 		})
 	})
 })
+
+const mediaNamespace = "operatarr-e2e-media"
+
+const mediaLibraryManifest = `apiVersion: feddema.dev/v1alpha1
+kind: MediaLibrary
+metadata:
+  name: e2e-library
+spec:
+  pvc:
+    size: 1Gi
+  access:
+    sharedGroupId: 5100
+`

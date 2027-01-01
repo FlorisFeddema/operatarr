@@ -6,11 +6,13 @@ ARG KUBECTL_VERSION=v1.38.0
 # renovate: datasource=github-releases depName=kubernetes-sigs/kind
 ARG KIND_VERSION=v0.33.0
 
+# kind mounts /lib/modules into its nodes; the devcontainer image has none.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
-        ca-certificates curl fuse-overlayfs make podman slirp4netns uidmap \
+        aardvark-dns ca-certificates curl fuse-overlayfs make nftables podman slirp4netns uidmap \
     && apt-get clean \
-    && find /var/lib/apt/lists -maxdepth 1 -type f -delete
+    && find /var/lib/apt/lists -maxdepth 1 -type f -delete \
+    && mkdir -p /lib/modules
 
 RUN set -eux; \
     case "${TARGETARCH}" in amd64|arm64) ;; *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; esac; \

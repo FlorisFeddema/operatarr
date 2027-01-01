@@ -28,6 +28,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -39,6 +40,8 @@ import (
 )
 
 const defaultNamespace = "default"
+
+var testMediaLibraryAccess = feddemadevv1alpha1.MediaLibraryAccess{SharedGroupID: 5100}
 
 var _ = Describe("MediaLibrary Controller", func() {
 	Context("When reconciling a resource", func() {
@@ -62,6 +65,7 @@ var _ = Describe("MediaLibrary Controller", func() {
 						Namespace: defaultNamespace,
 					},
 					Spec: feddemadevv1alpha1.MediaLibrarySpec{
+						Access: testMediaLibraryAccess,
 						PVC: feddemadevv1alpha1.MediaLibraryPVC{
 							Size: resource.MustParse("1Gi"),
 						},
@@ -115,6 +119,51 @@ var _ = Describe("MediaLibrary initialization Job spec", func() {
 		}))
 		Expect(medialibrary.DefaultLibraryRootPath).To(Equal("/library"))
 	})
+
+	It("initializes managed media with the shared group without changing the initializer UID", func() {
+		ml := &feddemadevv1alpha1.MediaLibrary{
+			Spec:   feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess},
+			Status: feddemadevv1alpha1.MediaLibraryStatus{EffectivePVC: new("library-pvc")},
+		}
+		pod := newPvcInitJob(ml, "test:latest").Spec.Template.Spec
+		Expect(pod.SecurityContext.RunAsUser).To(HaveValue(Equal(int64(5000))))
+		Expect(pod.SecurityContext.RunAsGroup).To(HaveValue(Equal(int64(5100))))
+		Expect(pod.SecurityContext.FSGroup).To(HaveValue(Equal(int64(5100))))
+	})
+})
+
+var _ = Describe("MediaLibrary group access validation", func() {
+	It("requires an explicit shared group and rejects changes", func() {
+		ctx := context.Background()
+		manifest := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": feddemadevv1alpha1.GroupVersion.String(),
+			"kind":       "MediaLibrary",
+			"metadata": map[string]any{
+				"name": "missing-group-access", "namespace": defaultNamespace,
+			},
+			"spec": map[string]any{"pvc": map[string]any{"size": "1Gi"}},
+		}}
+		Expect(k8sClient.Create(ctx, manifest)).To(MatchError(ContainSubstring("spec.access: Required value")))
+		Expect(unstructured.SetNestedMap(manifest.Object, map[string]any{}, "spec", "access")).To(Succeed())
+		Expect(k8sClient.Create(ctx, manifest)).To(MatchError(ContainSubstring("spec.access.sharedGroupId: Required value")))
+		Expect(unstructured.SetNestedField(manifest.Object, testMediaLibraryAccess.SharedGroupID, "spec", "access", "sharedGroupId")).To(Succeed())
+		Expect(unstructured.SetNestedMap(manifest.Object, map[string]any{}, "spec", "permissions")).To(Succeed())
+		Expect(k8sClient.Create(ctx, manifest, &client.CreateOptions{
+			FieldValidation: metav1.FieldValidationStrict,
+		})).To(MatchError(ContainSubstring(`unknown field "spec.permissions"`)))
+
+		library := &feddemadevv1alpha1.MediaLibrary{
+			ObjectMeta: metav1.ObjectMeta{Name: "group-access-validation", Namespace: defaultNamespace},
+			Spec: feddemadevv1alpha1.MediaLibrarySpec{
+				PVC:    feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi")},
+				Access: testMediaLibraryAccess,
+			},
+		}
+		Expect(k8sClient.Create(ctx, library)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, library)).To(Succeed()) })
+		library.Spec.Access.SharedGroupID = 5200
+		Expect(k8sClient.Update(ctx, library)).To(MatchError(ContainSubstring("access is immutable")))
+	})
 })
 
 var _ = Describe("MediaLibrary initialization Job status", func() {
@@ -123,7 +172,8 @@ var _ = Describe("MediaLibrary initialization Job status", func() {
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: defaultNamespace},
 			Spec: feddemadevv1alpha1.MediaLibrarySpec{
-				PVC: feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi")},
+				Access: testMediaLibraryAccess,
+				PVC:    feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi")},
 			},
 		}
 		Expect(k8sClient.Create(ctx, ml)).To(Succeed())
@@ -238,7 +288,7 @@ var _ = Describe("MediaLibrary Existing PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec:       feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
+			Spec:       feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
 		}
 		createMediaLibraryWithFinalizer(ctx, reconciler, ml)
 
@@ -279,7 +329,7 @@ var _ = Describe("MediaLibrary Existing PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec:       feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
+			Spec:       feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
 		}
 		createMediaLibraryWithFinalizer(ctx, reconciler, ml)
 
@@ -310,7 +360,7 @@ var _ = Describe("MediaLibrary Existing PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec:       feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
+			Spec:       feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
 		}
 		createMediaLibraryWithFinalizer(ctx, reconciler, ml)
 
@@ -359,7 +409,7 @@ var _ = Describe("MediaLibrary Managed PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec: feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{
+			Spec: feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{
 				Size:             resource.MustParse("1Gi"),
 				StorageClassName: &storageClass.Name,
 			}},
@@ -398,7 +448,7 @@ var _ = Describe("MediaLibrary Managed PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec:       feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi"), Annotations: map[string]string{"a": "1"}}},
+			Spec:       feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi"), Annotations: map[string]string{"a": "1"}}},
 		}
 		createMediaLibraryWithFinalizer(ctx, reconciler, ml)
 
@@ -434,7 +484,7 @@ var _ = Describe("MediaLibrary Managed PVC Scenarios", func() {
 
 		ml := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: mlName, Namespace: ns},
-			Spec:       feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi"), StorageClassName: &originalSC}},
+			Spec:       feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi"), StorageClassName: &originalSC}},
 		}
 		createMediaLibraryWithFinalizer(ctx, reconciler, ml)
 

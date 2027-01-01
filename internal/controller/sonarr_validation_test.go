@@ -178,24 +178,35 @@ var _ = Describe("Sonarr dependency reconciliation", func() {
 		Expect(condition.Message).To(ContainSubstring("not found"))
 	})
 
+	createMediaPVC := func(name string) *corev1.PersistentVolumeClaim {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: defaultNamespace},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, pvc)).To(Succeed()) })
+		return pvc
+	}
+
 	It("continues reconciling Sonarr resources when Gateway API is unavailable", func() {
 		const libraryName = "sonarr-gateway-library"
-		pvcName := "sonarr-gateway-pvc"
+		pvc := createMediaPVC("sonarr-gateway-pvc")
 		library := &feddemadevv1alpha1.MediaLibrary{
 			ObjectMeta: metav1.ObjectMeta{Name: libraryName, Namespace: defaultNamespace},
 			Spec: feddemadevv1alpha1.MediaLibrarySpec{
-				CrossNamespaceAccess: true,
-				PVC:                  feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName},
-			},
-			Status: feddemadevv1alpha1.MediaLibraryStatus{
-				EffectivePVC: &pvcName,
-				Initialized:  true,
+				Access: testMediaLibraryAccess,
+				PVC:    feddemadevv1alpha1.MediaLibraryPVC{Size: resource.MustParse("1Gi")},
 			},
 		}
 		Expect(k8sClient.Create(ctx, library)).To(Succeed())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(library), library)).To(Succeed())
 		library.Status = feddemadevv1alpha1.MediaLibraryStatus{
-			EffectivePVC: &pvcName,
+			EffectivePVC: &pvc.Name,
 			Initialized:  true,
 		}
 		Expect(k8sClient.Status().Update(ctx, library)).To(Succeed())
@@ -222,6 +233,9 @@ var _ = Describe("Sonarr dependency reconciliation", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sonarr), service)).To(Succeed())
 		statefulSet := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sonarr), statefulSet)).To(Succeed())
+		podSecurity := statefulSet.Spec.Template.Spec.SecurityContext
+		Expect(podSecurity.FSGroup).To(HaveValue(Equal(testMediaLibraryAccess.SharedGroupID)))
+		Expect(podSecurity.RunAsGroup).To(HaveValue(Equal(int64(5000))))
 
 		updated := &feddemadevv1alpha1.Sonarr{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sonarr), updated)).To(Succeed())
@@ -234,5 +248,48 @@ var _ = Describe("Sonarr dependency reconciliation", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sonarr), updated)).To(Succeed())
 		Expect(updated.ResourceVersion).To(Equal(resourceVersion))
+	})
+
+	It("mounts an existing group-access claim without changing its ownership or Sonarr's identity", func() {
+		const libraryName = "shared-sonarr-library"
+		pvc := createMediaPVC("shared-sonarr-pvc")
+		library := &feddemadevv1alpha1.MediaLibrary{
+			ObjectMeta: metav1.ObjectMeta{Name: libraryName, Namespace: defaultNamespace},
+			Spec: feddemadevv1alpha1.MediaLibrarySpec{
+				PVC:    feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvc.Name},
+				Access: testMediaLibraryAccess,
+			},
+		}
+		Expect(k8sClient.Create(ctx, library)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, library)).To(Succeed()) })
+		library.Status = feddemadevv1alpha1.MediaLibraryStatus{Initialized: true, EffectivePVC: &pvc.Name}
+		Expect(k8sClient.Status().Update(ctx, library)).To(Succeed())
+
+		sonarr := newSonarr("sonarr-with-shared-group", libraryName, false)
+		sonarr.Spec.PodSpec.SecurityContext = &corev1.PodSecurityContext{
+			RunAsUser:  new(int64(5200)),
+			RunAsGroup: new(int64(5300)),
+		}
+		Expect(k8sClient.Create(ctx, sonarr)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, sonarr)).To(Succeed()) })
+		reconciler := &SonarrReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(sonarr)}
+		for range 2 {
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		statefulSet := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, request.NamespacedName, statefulSet)).To(Succeed())
+		pod := statefulSet.Spec.Template.Spec
+		Expect(pod.Volumes).To(ContainElement(corev1.Volume{
+			Name: sonarrMediaVolumeName,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
+			},
+		}))
+		Expect(pod.SecurityContext.RunAsUser).To(HaveValue(Equal(int64(5200))))
+		Expect(pod.SecurityContext.RunAsGroup).To(HaveValue(Equal(int64(5300))))
+		Expect(pod.SecurityContext.SupplementalGroups).To(Equal([]int64{5100}))
+		Expect(pod.SecurityContext.FSGroup).To(BeNil())
 	})
 })

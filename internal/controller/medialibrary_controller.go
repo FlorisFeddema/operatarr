@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/FlorisFeddema/operatarr/internal/utils"
 	"github.com/FlorisFeddema/operatarr/jobrunner/medialibrary"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	lg "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -47,7 +49,18 @@ type MediaLibraryReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 
+	// APIReader reads objects that the manager does not cache, such as the
+	// PersistentVolume bound to a library's claim. It defaults to Client.
+	APIReader client.Reader
+
 	JobRunnerImage string
+}
+
+func (r *MediaLibraryReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // A local reconcile object tied to a single reconcile iteration
@@ -63,10 +76,16 @@ type mediaLibraryReconcile struct {
 // +kubebuilder:rbac:groups=feddema.dev,resources=medialibraries/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=feddema.dev,resources=medialibraries/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=create;get;list;watch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *MediaLibraryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	genChangedPredicate := predicate.GenerationChangedPredicate{}
+	mirrorPredicate := predicate.NewPredicateFuncs(func(object client.Object) bool {
+		return object.GetLabels()[mirrorLibraryUIDLabel] != ""
+	})
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&feddemadevv1alpha1.MediaLibrary{}).
@@ -74,6 +93,13 @@ func (r *MediaLibraryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(genChangedPredicate),
 		).
 		Owns(&v1.Job{}).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(mapMirrorToMediaLibrary),
+			builder.WithPredicates(mirrorPredicate),
+		).
+		Watches(&corev1.PersistentVolume{}, handler.EnqueueRequestsFromMapFunc(mapMirrorToMediaLibrary),
+			builder.WithPredicates(mirrorPredicate),
+		).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToMediaLibraries)).
 		Complete(r)
 }
 
@@ -90,26 +116,34 @@ func (r *MediaLibraryReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	reconcileHandler.object.Name = req.Name
 	reconcileHandler.object.Namespace = req.Namespace
 
-	err := reconcileHandler.reconcile()
-	return ctrl.Result{}, err
+	requeueAfter, err := reconcileHandler.reconcile()
+	return ctrl.Result{RequeueAfter: requeueAfter}, err
 }
 
-func (r *mediaLibraryReconcile) reconcile() error {
+func (r *mediaLibraryReconcile) reconcile() (time.Duration, error) {
 	// Load the object desired state based on resource, operator config and default values.
 	if err := r.loadDesiredState(); err != nil {
-		return client.IgnoreNotFound(err)
+		return 0, client.IgnoreNotFound(err)
 	}
 
 	// Preconcile step to handle deletion of resources
-	if s, err := r.preconcile(); err != nil || s {
-		return err
+	if s, requeueAfter, err := r.preconcile(); err != nil || s {
+		return requeueAfter, err
 	}
 
 	r.log.V(1).Info("Running MediaLibrary reconcilers")
-	if err := r.reconcileMainPvc(); err != nil {
-		return fmt.Errorf("unable to reconcile MediaLibrary PVC: %w", err)
+	// Remove mirrors of namespaces that are no longer allowed even if the library's claim is unavailable.
+	if _, err := r.removeMirrors(r.mirrorNamespaces()); err != nil {
+		return 0, fmt.Errorf("unable to remove MediaLibrary mirrors: %w", err)
 	}
-	return nil
+	if err := r.reconcileMainPvc(); err != nil {
+		return 0, fmt.Errorf("unable to reconcile MediaLibrary PVC: %w", err)
+	}
+	requeueAfter, err := r.reconcileMirrors()
+	if err != nil {
+		return 0, fmt.Errorf("unable to reconcile MediaLibrary mirrors: %w", err)
+	}
+	return requeueAfter, nil
 }
 
 func (r *mediaLibraryReconcile) loadDesiredState() error {
@@ -129,34 +163,41 @@ func (r *mediaLibraryReconcile) updateStatus() error {
 
 // preconcile handles finalizers and deletion logic
 // Returns true if reconciliation should stop
-func (r *mediaLibraryReconcile) preconcile() (bool, error) {
-	// Check if there is a finalizer present, if not, add it
-	if !controllerutil.ContainsFinalizer(&r.object, finalizerName) {
-		if ok := controllerutil.AddFinalizer(&r.object, finalizerName); !ok {
-			return true, errors.New("unable to add finalizer to mediaLibrary")
-		}
-		if err := r.Update(r.ctx, &r.object); err != nil {
-			return true, fmt.Errorf("unable to update MediaLibrary finalizer: %w", err)
-		}
-		return true, nil
-	}
-
+func (r *mediaLibraryReconcile) preconcile() (bool, time.Duration, error) {
 	// Check if the resource is being deleted.
 	if !r.object.GetDeletionTimestamp().IsZero() {
-		if controllerutil.ContainsFinalizer(&r.object, finalizerName) {
-			r.log.Info("performing finalization before deletion of mediaLibrary")
-
-			// TODO: perform finalization
-
-			// Remove finalizer when done
-			if ok := controllerutil.RemoveFinalizer(&r.object, finalizerName); !ok {
-				return true, errors.New("unable to remove finalizer")
-			}
-			return true, nil
+		if !controllerutil.ContainsFinalizer(&r.object, finalizerName) {
+			return true, 0, nil
 		}
-		return true, errors.New("deletion requested but finalizer not found")
+
+		// Mirrors cannot have owner references, so remove them before the library.
+		// Claims still mounted by consumers stay until those consumers stop.
+		remaining, err := r.removeMirrors(nil)
+		if err != nil {
+			return true, 0, fmt.Errorf("unable to remove MediaLibrary mirrors: %w", err)
+		}
+		if remaining {
+			r.log.V(1).Info("Waiting for MediaLibrary mirrors to be removed")
+			return true, mirrorRequeueInterval, nil
+		}
+
+		controllerutil.RemoveFinalizer(&r.object, finalizerName)
+		if err := r.Update(r.ctx, &r.object); err != nil {
+			return true, 0, fmt.Errorf("unable to remove MediaLibrary finalizer: %w", err)
+		}
+		r.log.Info("MediaLibrary finalized")
+		return true, 0, nil
 	}
-	return false, nil
+
+	// Check if there is a finalizer present, if not, add it
+	if !controllerutil.ContainsFinalizer(&r.object, finalizerName) {
+		controllerutil.AddFinalizer(&r.object, finalizerName)
+		if err := r.Update(r.ctx, &r.object); err != nil {
+			return true, 0, fmt.Errorf("unable to update MediaLibrary finalizer: %w", err)
+		}
+		return true, 0, nil
+	}
+	return false, 0, nil
 }
 
 func (r *mediaLibraryReconcile) reconcileMainPvc() error {
@@ -336,7 +377,7 @@ func initializeJob(r *mediaLibraryReconcile) error {
 }
 
 func newPvcInitJob(f *feddemadevv1alpha1.MediaLibrary, image string) *v1.Job {
-	permissions := effectiveMediaPermissions(f.Spec.Permissions)
+	sharedGroupID := f.Spec.Access.SharedGroupID
 
 	return &v1.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -395,11 +436,10 @@ func newPvcInitJob(f *feddemadevv1alpha1.MediaLibrary, image string) *v1.Job {
 					RestartPolicy: corev1.RestartPolicyNever,
 					NodeSelector:  map[string]string{"kubernetes.io/arch": "arm64"}, // TODO: remove once multi-arch support is added
 					SecurityContext: &corev1.PodSecurityContext{
-						RunAsNonRoot:       new(true),
-						RunAsUser:          permissions.RunAsUser,
-						RunAsGroup:         permissions.RunAsGroup,
-						FSGroup:            permissions.FSGroup,
-						SupplementalGroups: permissions.SupplementalGroups,
+						RunAsNonRoot: new(true),
+						RunAsUser:    new(defaultWorkloadID),
+						RunAsGroup:   &sharedGroupID,
+						FSGroup:      &sharedGroupID,
 						SeccompProfile: &corev1.SeccompProfile{
 							Type: corev1.SeccompProfileTypeRuntimeDefault,
 						},

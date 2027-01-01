@@ -3,6 +3,8 @@ apiVersion: feddema.dev/v1alpha1
 metadata:
   name: medialibrary
 spec:
+  access:
+    sharedGroupId: 5100
   pvc:
     storageClassName: ceph-block-nvme-2
     size: 2Gi

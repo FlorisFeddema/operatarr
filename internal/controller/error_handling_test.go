@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -113,11 +114,12 @@ func TestSonarrStepAndStatusErrors(t *testing.T) {
 	}
 	library := &feddemadevv1alpha1.MediaLibrary{
 		ObjectMeta: metav1.ObjectMeta{Name: testLibraryName, Namespace: defaultNamespace},
-		Status:     feddemadevv1alpha1.MediaLibraryStatus{Initialized: true},
+		Status:     feddemadevv1alpha1.MediaLibraryStatus{Initialized: true, EffectivePVC: new(testLibraryName)},
 	}
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: testLibraryName, Namespace: defaultNamespace}}
 	stepErr := errors.New("service create rejected")
 	statusErr := errors.New("status update rejected")
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sonarr, library).
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sonarr, library, claim).
 		WithStatusSubresource(sonarr, library).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
 			return stepErr
@@ -228,7 +230,7 @@ func TestDependencyAndStatusErrorsPreserveBothCauses(t *testing.T) {
 				}
 			} else {
 				object = &feddemadevv1alpha1.MediaLibrary{
-					Spec: feddemadevv1alpha1.MediaLibrarySpec{PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
+					Spec: feddemadevv1alpha1.MediaLibrarySpec{Access: testMediaLibraryAccess, PVC: feddemadevv1alpha1.MediaLibraryPVC{PVCName: &pvcName}},
 				}
 			}
 			object.SetName("test")
@@ -340,5 +342,52 @@ func TestMissingEffectivePVCIsAnError(t *testing.T) {
 		if err := initializeJob(&mediaLibraryReconcile{object: object, log: logr.Discard()}); err == nil {
 			t.Fatal("expected initialization to reject missing effective PVC")
 		}
+	}
+}
+
+func TestSonarrDeletionReleasesFinalizer(t *testing.T) {
+	for _, failUpdate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failUpdate=%t", failUpdate), func(t *testing.T) {
+			scheme := errorTestScheme(t)
+			sonarr := &feddemadevv1alpha1.Sonarr{ObjectMeta: metav1.ObjectMeta{
+				Name: testSonarrName, Namespace: defaultNamespace, Finalizers: []string{finalizerName},
+			}}
+			injected := errors.New("update rejected")
+			funcs := interceptor.Funcs{}
+			if failUpdate {
+				funcs.Update = func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+					return injected
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sonarr).WithInterceptorFuncs(funcs).Build()
+			if err := c.Delete(context.Background(), sonarr); err != nil {
+				t.Fatal(err)
+			}
+			var logs []string
+			log := funcr.NewJSON(func(output string) { logs = append(logs, output) }, funcr.Options{})
+			ctx := lg.IntoContext(context.Background(), log)
+			reconciler := &SonarrReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sonarr)}
+
+			_, err := reconciler.Reconcile(ctx, req)
+			if failUpdate {
+				if !errors.Is(err, injected) || !strings.Contains(err.Error(), "Sonarr finalizer") || len(logs) != 0 {
+					t.Fatalf("expected a contextual, unlogged finalizer error, got %v, %v", err, logs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("finalization failed: %v", err)
+			}
+			if err := c.Get(ctx, req.NamespacedName, &feddemadevv1alpha1.Sonarr{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected Sonarr to be deleted after releasing its finalizer, got %v", err)
+			}
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconciling a deleted Sonarr should be a no-op: %v", err)
+			}
+			if len(logs) != 1 || !strings.Contains(logs[0], "Sonarr finalized") {
+				t.Fatalf("expected a single finalization log, got %v", logs)
+			}
+		})
 	}
 }

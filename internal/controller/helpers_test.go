@@ -9,7 +9,6 @@ import (
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	feddemadevv1alpha1 "github.com/FlorisFeddema/operatarr/api/v1alpha1"
 	"github.com/FlorisFeddema/operatarr/internal/utils"
 )
 
@@ -119,27 +118,5 @@ var _ = Describe("helpers constants", func() {
 		combo := fmt.Sprintf("%s|%s", typeAvailable, typeDegraded)
 		Expect(combo).To(ContainSubstring("Available"))
 		Expect(combo).To(ContainSubstring("Degraded"))
-	})
-})
-
-var _ = Describe("effectiveMediaPermissions", func() {
-	It("uses the API defaults when permissions are omitted", func() {
-		permissions := effectiveMediaPermissions(nil)
-
-		Expect(*permissions.RunAsUser).To(Equal(int64(5000)))
-		Expect(*permissions.RunAsGroup).To(Equal(int64(5000)))
-		Expect(*permissions.FSGroup).To(Equal(int64(5000)))
-		Expect(permissions.SupplementalGroups).To(BeNil())
-	})
-
-	It("preserves configured values and defaults omitted fields", func() {
-		runAsUser := int64(1000)
-		permissions := effectiveMediaPermissions(&feddemadevv1alpha1.MediaPermissions{
-			RunAsUser: &runAsUser,
-		})
-
-		Expect(*permissions.RunAsUser).To(Equal(runAsUser))
-		Expect(*permissions.RunAsGroup).To(Equal(int64(5000)))
-		Expect(*permissions.FSGroup).To(Equal(int64(5000)))
 	})
 })

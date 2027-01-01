@@ -6,4 +6,7 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: medialibrary-sample
 spec:
-  # TODO(user): Add fields here
+  pvc:
+    size: 500Gi
+  access:
+    sharedGroupId: 5100

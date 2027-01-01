@@ -83,10 +83,30 @@ test: manifests generate fmt vet envtest ## Run tests.
 	export KUBEBUILDER_ASSETS; \
 	go test $$(go list ./... | grep -v /e2e) $(TEST_ARGS)
 
-# Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
-.PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
-test-e2e:
-	go test ./test/e2e/ -v -ginkgo.v
+KIND_CLUSTER ?= kind
+KIND_EXPERIMENTAL_PROVIDER ?= $(CONTAINER_TOOL)
+E2E_BUILD_FLAGS ?=
+E2E_SNAPSHOTTER ?= overlayfs
+
+.PHONY: test-e2e
+test-e2e: ## Run the operator smoke test against a disposable kind cluster.
+	go test ./test/e2e/ -count=1 -v -ginkgo.v
+
+# Use local containerd import for Podman; kind's transfer import fails with native snapshots.
+.PHONY: e2e-image
+e2e-image:
+	$(KIND_EXPERIMENTAL_PROVIDER) build $(E2E_BUILD_FLAGS) --tag "$(IMG)" .
+	export KIND_EXPERIMENTAL_PROVIDER="$(KIND_EXPERIMENTAL_PROVIDER)"; \
+	if [ "$$KIND_EXPERIMENTAL_PROVIDER" = podman ]; then \
+		nodes=$$(kind get nodes --name "$(KIND_CLUSTER)"); \
+		test -n "$$nodes" || { echo "No nodes in kind cluster $(KIND_CLUSTER)" >&2; exit 1; }; \
+		for node in $$nodes; do \
+			podman save --format docker-archive "$(IMG)" | \
+				podman exec -i "$$node" ctr -n k8s.io images import --local --snapshotter "$(E2E_SNAPSHOTTER)" -; \
+		done; \
+	else \
+		kind load docker-image "$(IMG)" --name "$(KIND_CLUSTER)"; \
+	fi
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -193,6 +213,10 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
 $(ENVTEST): $(LOCALBIN)
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
+
+.PHONY: envtest-assets
+envtest-assets: envtest ## Download the Kubernetes binaries for envtest.
+	$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
 
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
